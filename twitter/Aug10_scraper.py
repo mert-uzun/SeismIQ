@@ -1,4 +1,7 @@
 import os, csv, time, requests
+import argparse
+import tempfile
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo         
 
@@ -81,8 +84,21 @@ def row_from_tweet(t):
         "conversation_id": t.get("conversationId"),
     }
 
-def get_page(headers, params):
+def get_page(headers, params, *, blipbird=False):
     """Request one page; honor Retry-After on 429 and back off on 5xx."""
+    if blipbird:
+        r = requests.get(
+            "https://api.blipbird.com/twitter/tweet/advanced_search",
+            headers=headers, params=params, timeout=30, allow_redirects=False,
+        )
+        r.raise_for_status()
+        if r.status_code != 200:
+            raise RuntimeError(f"Unexpected HTTP {r.status_code}")
+        data = r.json()
+        if data.get("status") == "error" or not isinstance(data.get("tweets"), list):
+            raise RuntimeError("Invalid search page")
+        return data
+
     backoff = 1.0
     while True:
         r = requests.get(base_url, headers=headers, params=params, timeout=30)
@@ -106,21 +122,42 @@ def get_page(headers, params):
         r.raise_for_status()
         return r.json()
 
-def fetch_forward():
-    if not api_key or api_key == "YOUR_KEY":
-        raise SystemExit("set env twitterapi_io_key or paste your key into api_key")
+@contextmanager
+def csv_output(path):
+    """Publish only nonempty results after a successful run."""
+    tmp = tempfile.NamedTemporaryFile(
+        mode="w", newline="", encoding="utf-8", dir=os.path.dirname(path) or ".", delete=False
+    )
+    try:
+        with tmp:
+            writer = csv.DictWriter(tmp, fieldnames=fields, quoting=csv.QUOTE_MINIMAL)
+            writer.writeheader()
+            header_end = tmp.tell()
+            yield writer
+            has_rows = tmp.tell() > header_end
+        if has_rows:
+            os.replace(tmp.name, path)
+    finally:
+        if os.path.exists(tmp.name):
+            os.unlink(tmp.name)
 
-    headers = {"X-API-Key": api_key.strip()}
+
+def fetch_forward(*, blipbird_pages=None):
+    blipbird = blipbird_pages is not None
+    if blipbird and blipbird_pages < 1:
+        raise SystemExit("--blipbird-pages must be positive")
+    key = os.getenv("BLIPBIRD_API_KEY") if blipbird else api_key
+    if not key or not key.strip() or key == "YOUR_KEY":
+        raise SystemExit("Set BLIPBIRD_API_KEY" if blipbird else "Set twitterapi_io_key")
+
+    headers = {"X-API-Key": key.strip()}
     start_dt = datetime.strptime(start_local, "%Y-%m-%d %H:%M:%S")
     end_dt = datetime.strptime(end_local, "%Y-%m-%d %H:%M:%S") if end_local else None
 
     seen = set()
     total = 0
 
-    with open(out_csv, "w", newline="", encoding="utf-8") as f:
-        w = csv.DictWriter(f, fieldnames=fields, quoting=csv.QUOTE_MINIMAL)
-        w.writeheader()
-
+    with csv_output(out_csv) as w:
         current_start = start_dt
         while True:
             current_end = current_start + timedelta(minutes=slice_minutes)
@@ -135,12 +172,18 @@ def fetch_forward():
             print(f"query: {q}")
 
             cursor = ""
+            cursors = set()
             while True:
+                if blipbird and blipbird_pages == 0:
+                    print(f"Page limit reached. Collected {total} tweets.")
+                    return
                 params = {"query": q, "queryType": query_type}
                 if cursor:
                     params["cursor"] = cursor
 
-                data = get_page(headers, params)
+                data = get_page(headers, params, blipbird=blipbird)
+                if blipbird:
+                    blipbird_pages -= 1
                 tweets = data.get("tweets") or []
 
                 for t in tweets:
@@ -153,21 +196,24 @@ def fetch_forward():
                     print(f"saved {total}: {tid}")
 
                     if tweet_cap_total and total >= tweet_cap_total:
-                        print(f"\Cap reached. saved {total} to {out_csv}")
+                        print(f"Cap reached. Collected {total} to {out_csv}")
                         return
 
                 if not data.get("has_next_page"):
                     break
                 cursor = data.get("next_cursor") or ""
-                if not cursor:
-                    break
+                if not cursor or cursor in cursors:
+                    raise RuntimeError("Missing or repeated next cursor")
+                cursors.add(cursor)
                 time.sleep(0.4)
 
             if end_dt and current_end >= end_dt:
                 break
             current_start = current_end
 
-    print(f"\Saved {total} tweets to {out_csv}")
+    print(f"Collected {total} tweets to {out_csv}")
 
 if __name__ == "__main__":
-    fetch_forward()
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--blipbird-pages", type=int, help="Opt into paid search with a total page limit")
+    fetch_forward(blipbird_pages=parser.parse_args().blipbird_pages)
